@@ -72,7 +72,6 @@ if (ref !== undefined && lib !== undefined) {
 // TypeDoc's, so it is set before the map is imported.
 if (ref !== undefined) {
   process.env.RNS_LIB_REPO = orExit(() => checkoutRef(ref));
-  exit("Forced failure for a fork test of the api reference workflow (not for upstream).");
 } else if (lib !== undefined) {
   process.env.RNS_LIB_REPO = lib;
 }
