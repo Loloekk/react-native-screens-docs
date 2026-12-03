@@ -31,6 +31,7 @@
 // workflow still checks what this script hands over before pushing it.
 
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   createWriteStream,
@@ -66,8 +67,19 @@ const HIDDEN_FROM_GEN_API = [
   'GITHUB_STEP_SUMMARY',
 ];
 
+const inActions = process.env.GITHUB_ACTIONS === 'true';
+
 function exit(message) {
-  console.error(`[api-reference-pr] ${message}`);
+  if (inActions) {
+    // An annotation, so that the reason shows on the run's page.
+    const escaped = message
+      .replace(/%/g, '%25')
+      .replace(/\r/g, '%0D')
+      .replace(/\n/g, '%0A');
+    console.error(`::error::${escaped}`);
+  } else {
+    console.error(`[api-reference-pr] ${message}`);
+  }
   process.exit(1);
 }
 
@@ -318,6 +330,10 @@ const generated = await new Promise(done => {
   };
   const env = { ...process.env };
   for (const name of HIDDEN_FROM_GEN_API) delete env[name];
+  // The library's code prints to the job's log; with workflow commands stopped, nothing it prints
+  // can set an output, mask a value or annotate the run.
+  const resume = inActions && randomUUID();
+  if (resume) console.log(`::stop-commands::${resume}`);
   const child = spawn('yarn', ['gen:api', '--ref', sha], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env,
@@ -331,8 +347,12 @@ const generated = await new Promise(done => {
       log.write(chunk);
     });
   }
-  child.on('error', error => end(`${error.message}\n`, false));
-  child.on('close', status => end('', status === 0));
+  const finish = (text, ok) => {
+    if (resume) console.log(`::${resume}::`);
+    end(text, ok);
+  };
+  child.on('error', error => finish(`${error.message}\n`, false));
+  child.on('close', status => finish('', status === 0));
 });
 
 // What the run changed; files already changed before it (only possible outside the generated
@@ -461,6 +481,8 @@ const logTail = readFileSync(logFile, 'utf8')
   .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
   .trimEnd()
   .split('\n')
+  // Yarn's log groups for the job's log.
+  .filter(line => !/^::(end)?group::/.test(line))
   .slice(-LOG_TAIL_LINES)
   .join('\n')
   // GitHub refuses a body over 65536 characters.
