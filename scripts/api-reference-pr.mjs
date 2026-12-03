@@ -3,11 +3,15 @@
 // `.github/workflows/api-reference.yml` runs it and then pushes and opens what it prepared; run
 // locally, it changes only the local repository and pushes nothing.
 //
-//   --sha    a full commit SHA on the library's `main`; without it, `main`'s current tip
-//   --out    where the result goes (default: a new temporary folder, printed at the end)
-//   --repo   the docs repository the pull request is for (default: `$GITHUB_REPOSITORY`, else
-//            software-mansion/react-native-screens-docs); its branches and pull requests are read
-//            to skip a commit that already has one
+//   --sha        a full commit SHA on the library's `main`; without it, `main`'s current tip
+//   --out        where the result goes (default: a new temporary folder, printed at the end)
+//   --repo       the docs repository the pull request is for (default: `$GITHUB_REPOSITORY`, else
+//                software-mansion/react-native-screens-docs); its branches and pull requests are
+//                read to skip a commit that already has one
+//   --body-only  only check `--sha` and write the pull request's body to `--out`: a draft's with
+//                the end of `--log`, else the regenerated reference's. The workflow writes the body
+//                this way in the job that publishes, rather than taking it from the one that ran
+//                `gen:api`. Changes nothing in the repository.
 //
 // It runs `yarn gen:api --ref <sha>` on the checked-out commit and commits the result on a new
 // local branch, `bot/api-reference-<sha>`, without leaving the current branch. The result is one of:
@@ -26,9 +30,11 @@
 // without an open pull request, staged changes, uncommitted changes in `docs/` or the lock, files
 // written outside the API reference.
 //
-// `gen:api` runs the library's code (its package manager and dependencies), so it gets an
-// environment without tokens or the files through which an Actions step reports results. The
-// workflow still checks what this script hands over before pushing it.
+// `gen:api` runs the library's code (its package manager and dependencies). It gets an environment
+// without tokens or the files through which an Actions step reports results, and on Actions what it
+// prints cannot run workflow commands. That only makes misuse harder: on Actions the boundary is
+// the workflow's split into a job that runs this script with a read-only token and one that checks
+// the branch, writes the commit and the body itself and publishes them.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -116,7 +122,13 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 process.chdir(root);
 
 const {
-  values: { sha: shaArg, out: outArg, repo: repoArg },
+  values: {
+    sha: shaArg,
+    out: outArg,
+    repo: repoArg,
+    'body-only': bodyOnly,
+    log: logArg,
+  },
 } = (() => {
   try {
     return parseArgs({
@@ -124,6 +136,8 @@ const {
         sha: { type: 'string' },
         out: { type: 'string' },
         repo: { type: 'string' },
+        'body-only': { type: 'boolean' },
+        log: { type: 'string' },
       },
     });
   } catch (error) {
@@ -131,10 +145,13 @@ const {
   }
 })();
 
+if (logArg !== undefined && !bodyOnly) exit('--log goes with --body-only.');
+if (bodyOnly && !outArg) exit('--body-only needs --out.');
+
 const repo = repoArg || process.env.GITHUB_REPOSITORY || DOCS;
-// Outside the real docs repository (a fork testing the workflow, a local run) the pull request
-// must not notify the people who merged library pull requests, nor add "mentioned this" to those
-// pull requests' timelines, so mentions and references are written as code.
+// Outside the real docs repository (a fork testing the workflow) the pull request must not notify
+// the people who merged library pull requests, nor add "mentioned this" to those pull requests'
+// timelines, so mentions and references are written as code.
 const notify = repo === DOCS;
 
 // An empty `--sha`, as the workflow passes when its input is left empty, means `main`'s tip.
@@ -170,24 +187,151 @@ if (onMain !== 'behind' && onMain !== 'identical') {
   );
 }
 
-// A commit older than the one the checked-out reference comes from would take it back.
+// The commit must contain the one the checked-out reference comes from; an older one, or one that
+// lacks part of its history, would take the reference back.
 const previous = JSON.parse(readFileSync(LOCK_FILE, 'utf8')).commit;
-if (
-  gh(
-    'api',
-    `repos/${LIBRARY}/compare/${sha}...${previous}`,
-    '--jq',
-    '.status',
-  ) === 'ahead'
-) {
+const sincePrevious = gh(
+  'api',
+  `repos/${LIBRARY}/compare/${previous}...${sha}`,
+  '--jq',
+  '.status',
+);
+if (sincePrevious !== 'ahead' && sincePrevious !== 'identical') {
   exit(
-    `${sha} is older than ${previous}, which ${LOCK_FILE} records; generating from it would take the API reference back.`,
+    `${sha} does not contain ${previous}, which ${LOCK_FILE} records (compared with it, it is "${sincePrevious}"); generating from it would take the API reference back.`,
   );
+}
+
+// The library pull request the commit came from, for the body. `merged_by` is only in a single
+// pull request's data, not in the commit's list of pull requests.
+const pullRequest = (() => {
+  const merged = ghJson('api', `repos/${LIBRARY}/commits/${sha}/pulls`).find(
+    pr => pr.merged_at && pr.base.ref === 'main',
+  );
+  if (!merged) return undefined;
+  const { number, title, merged_by } = ghJson(
+    'api',
+    `repos/${LIBRARY}/pulls/${merged.number}`,
+  );
+  return { number, title, mergedBy: merged_by?.login };
+})();
+
+/** `text` as inline code, with a fence the text cannot close. */
+function inlineCode(text) {
+  const longest = Math.max(
+    0,
+    ...(text.match(/`+/g) ?? []).map(ticks => ticks.length),
+  );
+  const fence = '`'.repeat(longest + 1);
+  const padding = /^`|`$/.test(text) ? ' ' : '';
+  return `${fence}${padding}${text}${padding}${fence}`;
+}
+
+/** `text` as a code block, with a fence the text cannot close. */
+function codeBlock(text) {
+  const longest = Math.max(
+    0,
+    ...(text.match(/`+/g) ?? []).map(ticks => ticks.length),
+  );
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return `${fence}\n${text}\n${fence}`;
+}
+
+// Code spans keep a reference or a mention from linking outside the real docs repository. The
+// title is always code: it can hold `@someone` or `#123`, which would notify or link the wrong
+// issue here.
+const libraryPr = number =>
+  notify ? `${LIBRARY}#${number}` : inlineCode(`${LIBRARY}#${number}`);
+const mention = login => (notify ? `@${login}` : inlineCode(`@${login}`));
+
+const commitLink = `[\`react-native-screens@${short}\`](https://github.com/${LIBRARY}/commit/${sha})`;
+const compareLink = `[${previous.slice(0, 12)}...${short}](https://github.com/${LIBRARY}/compare/${previous}...${sha})`;
+const latest = pullRequest
+  ? `The last library pull request in it is ${libraryPr(pullRequest.number)}, ${inlineCode(pullRequest.title)}${pullRequest.mergedBy ? `, merged by ${mention(pullRequest.mergedBy)}` : ''}.`
+  : 'Its last commit was pushed to `main` without a pull request.';
+const runUrl =
+  process.env.GITHUB_RUN_ID &&
+  `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+
+/**
+ * The pull request's body: a draft's, with the end of `gen:api`'s log, when `logFile` is given.
+ * The log may hold anything the library's code printed, so it goes into a code block.
+ */
+function body(logFile) {
+  const generated = logFile === undefined;
+  const logTail = generated
+    ? ''
+    : readFileSync(logFile, 'utf8')
+        // Terminal escape sequences, in case a tool writes them into a pipe anyway.
+        .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+        .trimEnd()
+        .split('\n')
+        // Yarn's log groups for the job's log.
+        .filter(line => !/^::(end)?group::/.test(line))
+        .slice(-LOG_TAIL_LINES)
+        .join('\n')
+        // GitHub refuses a body over 65536 characters.
+        .slice(-LOG_TAIL_CHARS);
+
+  return [
+    '## Summary',
+    '',
+    ...(notify
+      ? []
+      : [
+          `> Test run outside ${DOCS}: library pull requests and people are written as code, so nothing is linked or notified.`,
+          '',
+        ]),
+    generated
+      ? `Regenerates the API reference from ${commitLink} on the library's \`main\`: ${compareLink} since the reference on \`main\`. ${latest}`
+      : `\`yarn gen:api --ref ${sha}\` failed for ${commitLink} on the library's \`main\` (${compareLink} since the reference on \`main\`), so this draft has no generated changes yet. ${latest}`,
+    ...(runUrl
+      ? ['', `Prepared by the **api reference** workflow: ${runUrl}`]
+      : []),
+    ...(generated
+      ? []
+      : [
+          '',
+          `The end of the log (the whole log is in the run):`,
+          '',
+          codeBlock(logTail),
+          '',
+          'To finish it:',
+          '',
+          `- If the docs need a change (a new family in \`plugins/typedoc-rns/feature-map.mts\`, its page, a sidebar entry, a generator fix): check out \`${branch}\`, make the change, run \`yarn gen:api --ref ${sha}\`, commit both, push, mark the pull request ready and rename it.`,
+          '- If the library needs a fix: fix it there. The run for that merge prepares its own pull request, and this one can be closed.',
+          '- If the failure was temporary (a network error while fetching the library or its dependencies): close this pull request, delete its branch and run the workflow again.',
+        ]),
+    '',
+    '## Related main repo PR',
+    '',
+    pullRequest ? libraryPr(pullRequest.number) : 'N/A (no pull request)',
+    '',
+    '## Target version',
+    '',
+    '- [x] `next` (`main`) — the unreleased version',
+    '',
+    '## Test plan',
+    '',
+    '- [ ] **docs publish** passed on this pull request (a pull request opened by `GITHUB_TOKEN` waits for **Approve workflows to run**)',
+    '',
+  ].join('\n');
+}
+
+if (bodyOnly) {
+  const out = resolve(callerDir, outArg);
+  mkdirSync(out, { recursive: true });
+  writeFileSync(
+    join(out, 'body.md'),
+    body(logArg === undefined ? undefined : resolve(callerDir, logArg)),
+  );
+  process.exit(0);
 }
 
 // A commit with an open pull request is handled: a run would otherwise write over fixes pushed to
 // its branch. One whose pull request was closed or merged and whose branch is gone can run again;
-// after a merge that finds nothing to change.
+// after a merge that finds nothing to change. A fork's pull request from a branch of the same name
+// does not count.
 const existing = ghJson(
   'pr',
   'list',
@@ -198,8 +342,8 @@ const existing = ghJson(
   '--state',
   'open',
   '--json',
-  'url',
-);
+  'url,isCrossRepository',
+).filter(pr => !pr.isCrossRepository);
 const branchOnGitHub = (() => {
   try {
     run('gh', ['api', `repos/${repo}/branches/${branch}`, '--jq', '.name']);
@@ -290,33 +434,34 @@ const changedFiles = () =>
     .filter(file => !(outIsInRepo && file.startsWith(`${outInRepo}/`)));
 const changedBefore = new Set(changedFiles());
 
-/** Puts `docs/` and the lock back as they were before `gen:api`, index included; both were clean. */
-function restoreGenerated() {
-  git(
-    'restore',
-    '--source=HEAD',
-    '--staged',
-    '--worktree',
-    '--',
-    'docs',
-    LOCK_FILE,
-  );
-  git('clean', '--quiet', '--force', '-d', '--', 'docs');
-}
+const isGenerated = file =>
+  file === LOCK_FILE ||
+  (file.startsWith('docs/') && file.includes('/api-reference/'));
+const inHead = new Set(
+  git('ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', 'docs', LOCK_FILE)
+    .split('\0')
+    .filter(Boolean),
+);
 
-// The library pull request the commit came from, for the body. `merged_by` is only in a single
-// pull request's data, not in the commit's list of pull requests.
-const pullRequest = (() => {
-  const merged = ghJson('api', `repos/${LIBRARY}/commits/${sha}/pulls`).find(
-    pr => pr.merged_at && pr.base.ref === 'main',
-  );
-  if (!merged) return undefined;
-  const { number, title, merged_by } = ghJson(
-    'api',
-    `repos/${LIBRARY}/pulls/${merged.number}`,
-  );
-  return { number, title, mergedBy: merged_by?.login };
-})();
+/** Puts generated files `gen:api` changed back as they were before it; they were clean. */
+function restoreGenerated(files) {
+  const tracked = files.filter(file => inHead.has(file));
+  if (tracked.length > 0) {
+    // Paths as they are, not as patterns: a `*` or `[` in a name matches only itself.
+    git(
+      '--literal-pathspecs',
+      'restore',
+      '--source=HEAD',
+      '--staged',
+      '--worktree',
+      '--',
+      ...tracked,
+    );
+  }
+  for (const file of files.filter(file => !inHead.has(file))) {
+    rmSync(join(root, file), { force: true });
+  }
+}
 
 // `gen:api`'s output goes to the log and stays visible as it runs.
 const logFile = join(out, 'gen-api.log');
@@ -356,26 +501,27 @@ const generated = await new Promise(done => {
 });
 
 // What the run changed; files already changed before it (only possible outside the generated
-// paths, checked above) are not its doing.
+// paths, checked above) are not its doing. Only these are restored or committed, so that an edit
+// made elsewhere while `gen:api` runs stays as it is.
 const changed = changedFiles().filter(file => !changedBefore.has(file));
+const changedGenerated = changed.filter(isGenerated);
 if (generated) {
-  const outside = changed.filter(
-    file =>
-      file !== LOCK_FILE &&
-      !(file.startsWith('docs/') && file.includes('/api-reference/')),
-  );
+  const outside = changed.filter(file => !isGenerated(file));
   if (outside.length > 0) {
-    restoreGenerated();
+    restoreGenerated(changedGenerated);
     exit(
-      `gen:api changed files outside the API reference (left as they are; docs/ and the lock are restored):\n  ${outside.join('\n  ')}`,
+      `Files outside the API reference changed while gen:api ran (left as they are; the generated files are restored):\n  ${outside.join('\n  ')}`,
     );
   }
+} else {
+  // What a failed run wrote half way is not part of the draft.
+  restoreGenerated(changedGenerated);
 }
 
-if (generated && changed.every(file => file === LOCK_FILE)) {
+if (generated && changedGenerated.every(file => file === LOCK_FILE)) {
   // The lock records the new commit after every run; on its own that is no reason for a pull
   // request, and the next one that changes the reference moves it.
-  restoreGenerated();
+  restoreGenerated(changedGenerated);
   finish('no-changes');
 }
 
@@ -396,13 +542,13 @@ const startingBranch = (() => {
   try {
     return git('symbolic-ref', '--quiet', '--short', 'HEAD');
   } catch {
-    return undefined; // detached, as on Actions
+    return undefined; // a detached HEAD
   }
 })();
 let commitError;
 git('switch', '--quiet', '-c', branch);
 try {
-  if (generated) git('add', '--all', '--', 'docs', LOCK_FILE);
+  if (generated) git('--literal-pathspecs', 'add', '--', ...changedGenerated);
   // The bot's commit does not run the user's hooks or signing, so it is the same everywhere.
   run(
     'git',
@@ -427,7 +573,7 @@ try {
   else git('switch', '--quiet', '--detach', base);
 }
 if (commitError) {
-  restoreGenerated();
+  restoreGenerated(changedGenerated);
   git('branch', '--quiet', '-D', branch);
   exit(`Could not commit on ${branch}:\n${failure(commitError)}`);
 }
@@ -439,98 +585,6 @@ git(
   `^${base}`,
 );
 
-/** `text` as inline code, with a fence the text cannot close. */
-function inlineCode(text) {
-  const longest = Math.max(
-    0,
-    ...(text.match(/`+/g) ?? []).map(ticks => ticks.length),
-  );
-  const fence = '`'.repeat(longest + 1);
-  const padding = /^`|`$/.test(text) ? ' ' : '';
-  return `${fence}${padding}${text}${padding}${fence}`;
-}
-
-/** `text` as a code block, with a fence the text cannot close. */
-function codeBlock(text) {
-  const longest = Math.max(
-    0,
-    ...(text.match(/`+/g) ?? []).map(ticks => ticks.length),
-  );
-  const fence = '`'.repeat(Math.max(3, longest + 1));
-  return `${fence}\n${text}\n${fence}`;
-}
-
-// Code spans keep a reference or a mention from linking outside the real docs repository. The
-// title is always code: it can hold `@someone` or `#123`, which would notify or link the wrong
-// issue here.
-const libraryPr = number =>
-  notify ? `${LIBRARY}#${number}` : inlineCode(`${LIBRARY}#${number}`);
-const mention = login => (notify ? `@${login}` : inlineCode(`@${login}`));
-
-const commitLink = `[\`react-native-screens@${short}\`](https://github.com/${LIBRARY}/commit/${sha})`;
-const compareLink = `[${previous.slice(0, 12)}...${short}](https://github.com/${LIBRARY}/compare/${previous}...${sha})`;
-const latest = pullRequest
-  ? `The last library pull request in it is ${libraryPr(pullRequest.number)}, ${inlineCode(pullRequest.title)}${pullRequest.mergedBy ? `, merged by ${mention(pullRequest.mergedBy)}` : ''}.`
-  : 'Its last commit was pushed to `main` without a pull request.';
-const runUrl =
-  process.env.GITHUB_RUN_ID &&
-  `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-
-const logTail = readFileSync(logFile, 'utf8')
-  // Terminal escape sequences, in case a tool writes them into a pipe anyway.
-  .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
-  .trimEnd()
-  .split('\n')
-  // Yarn's log groups for the job's log.
-  .filter(line => !/^::(end)?group::/.test(line))
-  .slice(-LOG_TAIL_LINES)
-  .join('\n')
-  // GitHub refuses a body over 65536 characters.
-  .slice(-LOG_TAIL_CHARS);
-
-const body = [
-  '## Summary',
-  '',
-  ...(notify
-    ? []
-    : [
-        `> Test run outside ${DOCS}: library pull requests and people are written as code, so nothing is linked or notified.`,
-        '',
-      ]),
-  generated
-    ? `Regenerates the API reference from ${commitLink} on the library's \`main\`: ${compareLink} since the reference on \`main\`. ${latest}`
-    : `\`yarn gen:api --ref ${sha}\` failed for ${commitLink} on the library's \`main\` (${compareLink} since the reference on \`main\`), so this draft has no generated changes yet. ${latest}`,
-  ...(runUrl
-    ? ['', `Prepared by the **api reference** workflow: ${runUrl}`]
-    : []),
-  ...(generated
-    ? []
-    : [
-        '',
-        `The end of the log (the whole log is in the run):`,
-        '',
-        codeBlock(logTail),
-        '',
-        'To finish it:',
-        '',
-        `- If the docs need a change (a new family in \`plugins/typedoc-rns/feature-map.mts\`, its page, a sidebar entry, a generator fix): check out \`${branch}\`, make the change, run \`yarn gen:api --ref ${sha}\`, commit both, push, mark the pull request ready and rename it.`,
-        '- If the library needs a fix: fix it there. The run for that merge prepares its own pull request, and this one can be closed.',
-        '- If the failure was temporary (a network error while fetching the library or its dependencies): close this pull request, delete its branch and run the workflow again.',
-      ]),
-  '',
-  '## Related main repo PR',
-  '',
-  pullRequest ? libraryPr(pullRequest.number) : 'N/A (no pull request)',
-  '',
-  '## Target version',
-  '',
-  '- [x] `next` (`main`) — the unreleased version',
-  '',
-  '## Test plan',
-  '',
-  '- [ ] **docs publish** passed on this pull request (a pull request opened by `GITHUB_TOKEN` waits for **Approve workflows to run**)',
-  '',
-].join('\n');
-writeFileSync(join(out, 'body.md'), body);
+writeFileSync(join(out, 'body.md'), body(generated ? undefined : logFile));
 
 finish(generated ? 'changes' : 'failed', { title, draft: !generated });

@@ -5,8 +5,9 @@
 #
 # Two jobs, so that the library's code — its package manager, dependencies and TypeDoc, run by
 # `gen:api` — never runs next to a token that can write: `generate` can only read and hands the
-# branch over as a git bundle; `publish` runs no code from the library, checks what it got and
-# only pushes and opens the pull request.
+# branch over as a git bundle. `publish` runs no code from the library and trusts nothing from
+# `generate`: it checks the files of the bundle's last commit, then writes the commit, its title and
+# the pull request's body itself, and pushes and opens that.
 name: api reference
 
 on:
@@ -30,6 +31,9 @@ permissions: {}
 jobs:
   generate:
     runs-on: ubuntu-latest
+    # The library's code runs in this job. It must not save anything to the cache, which
+    # `docs publish` restores next to its write token; the cache service enforces this.
+    cache-mode: none
     permissions:
       contents: read
       # `gh pr list` reads through GraphQL.
@@ -50,8 +54,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # No dependency cache: the library's code runs later in this job and could change what the
-      # cache would save, and `docs publish` restores the same cache next to its write token.
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -79,6 +81,7 @@ jobs:
     needs: generate
     if: needs.generate.outputs.result == 'changes' || needs.generate.outputs.result == 'failed'
     runs-on: ubuntu-latest
+    cache-mode: none
     permissions:
       contents: write
       pull-requests: write
@@ -89,69 +92,105 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Get the branch
         uses: actions/download-artifact@v4
         with:
           name: api-reference-pr
           path: ${{ runner.temp }}/api-reference-pr
 
-      # The branch, its name and the body come from a job that ran the library's code, so the
-      # branch is checked rather than trusted: one commit on top of this checkout, touching only
-      # the generated files (none in a draft), with the subject the script writes. The title is
-      # taken from that commit; `result.json` is not used.
+      # Only the files of the bundle's last commit are taken, and checked: the generated paths only,
+      # as plain files, and for changes a lock that records the commit. Its message, author and
+      # parents are not used.
       - name: Check the branch
         id: check
         env:
           BRANCH: ${{ needs.generate.outputs.branch }}
+          INPUT_SHA: ${{ inputs.sha }}
           DIR: ${{ runner.temp }}/api-reference-pr
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [[ $BRANCH =~ ^bot/api-reference-([0-9a-f]{40})$ ]] || fail "Unexpected branch name: $BRANCH"
           sha=${BASH_REMATCH[1]}
-          git fetch --quiet "$DIR/branch.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
-          [ "$(git rev-parse "$BRANCH^")" = "$GITHUB_SHA" ] || fail "$BRANCH is not one commit on top of $GITHUB_SHA."
+          input=${INPUT_SHA//[[:space:]]/}
+          [ -z "$input" ] || [ "$input" = "$sha" ] || fail "$BRANCH is not for the commit asked for, $input."
+          git -c fetch.fsckObjects=true fetch --quiet "$DIR/branch.bundle" "refs/heads/$BRANCH:refs/api-reference/bundle"
+          tree=$(git rev-parse --verify "refs/api-reference/bundle^{tree}")
           # Without rename detection a file moved into the reference also counts at its old path.
-          changed=$(git diff --no-renames --name-only "$GITHUB_SHA" "$BRANCH")
+          changed=$(git diff --no-renames --name-only "$GITHUB_SHA" "$tree")
           outside=$(grep -v -E '^(docs/.+/api-reference/.+|api-reference\.lock\.json)$' <<< "$changed" || true)
           [ -z "$outside" ] || fail "$BRANCH changes files outside the API reference: $outside"
-          # Generated files are plain files: no symbolic links (120000), no submodules (160000).
-          if git diff --no-renames --raw "$GITHUB_SHA" "$BRANCH" | grep -q -E '^:[0-7]+ (120000|160000) '; then
-            fail "$BRANCH adds a symbolic link or a submodule."
-          fi
-          title=$(git log -1 --format=%s "$BRANCH")
+          # Generated files are plain files (100644), or deleted (000000).
+          raw=$(git diff --no-renames --raw "$GITHUB_SHA" "$tree")
+          modes=$(awk '$2 != "100644" && $2 != "000000"' <<< "$raw")
+          [ -z "$modes" ] || fail "$BRANCH has a file that is not a plain file: $modes"
           if [ -z "$changed" ]; then
-            [ "$title" = "chore(docs): regenerate the API reference from react-native-screens@${sha:0:12} (gen:api failed)" ] ||
-              fail "Unexpected subject of an empty commit: $title"
             echo "draft=true" >> "$GITHUB_OUTPUT"
+            echo "title=chore(docs): regenerate the API reference from react-native-screens@${sha:0:12} (gen:api failed)" >> "$GITHUB_OUTPUT"
           else
-            [ "$title" = "chore(docs): regenerate the API reference from react-native-screens@${sha:0:12}" ] ||
-              fail "Unexpected subject: $title"
+            lock=$(git show "$tree:api-reference.lock.json" | jq -r .commit) || fail "$BRANCH has no readable api-reference.lock.json."
+            [ "$lock" = "$sha" ] || fail "$BRANCH's api-reference.lock.json records $lock, not $sha."
             echo "draft=false" >> "$GITHUB_OUTPUT"
+            echo "title=chore(docs): regenerate the API reference from react-native-screens@${sha:0:12}" >> "$GITHUB_OUTPUT"
           fi
-          echo "title=$title" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
+      # The body is written here from the library's data, which the script checks again (the commit
+      # is on `main` and contains the lock's); only a draft's log comes from `generate`, quoted in
+      # a code block.
+      - name: Write the body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.check.outputs.sha }}
+          DRAFT: ${{ steps.check.outputs.draft }}
+          DIR: ${{ runner.temp }}/api-reference-pr
+        run: |
+          log=()
+          if [ "$DRAFT" = true ]; then log=(--log "$DIR/gen-api.log"); fi
+          node scripts/api-reference-pr.mjs --body-only --sha "$SHA" --out "$RUNNER_TEMP/api-reference-body" "${log[@]}"
 
       # A pull request opened with `GITHUB_TOKEN` needs "Allow GitHub Actions to create and approve
       # pull requests" in the repository's Actions settings, and its workflows wait for "Approve
-      # workflows to run". The push starts no workflow. If the pull request cannot be opened, the
-      # branch is deleted again, so that the next run for the commit starts over.
+      # workflows to run". The push starts no workflow, and only creates the branch: if it exists
+      # (a re-run, a run for the same commit at the same time), nothing happens. If the pull request
+      # cannot be opened, the new branch is deleted again, so that the next run starts over.
       - name: Push the branch and open the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ needs.generate.outputs.branch }}
+          TREE: ${{ steps.check.outputs.tree }}
           TITLE: ${{ steps.check.outputs.title }}
           DRAFT: ${{ steps.check.outputs.draft }}
-          DIR: ${{ runner.temp }}/api-reference-pr
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
-          # The checkout kept no credentials; the pushes get them for themselves only.
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          push() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet origin "$@"; }
-          push "refs/heads/$BRANCH:refs/heads/$BRANCH"
+          commit=$(git commit-tree "$TREE" -p "$GITHUB_SHA" -m "$TITLE")
+          # The checkout kept no credentials; the pushes get them through the environment, which
+          # keeps the token out of the command line.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          if ! git push --quiet --force-with-lease="refs/heads/$BRANCH:" origin "$commit:refs/heads/$BRANCH"; then
+            echo "::error::Could not create $BRANCH; if it exists, an earlier run already opened its pull request, and this one changes nothing."
+            exit 1
+          fi
           draft=()
           if [ "$DRAFT" = true ]; then draft=(--draft); fi
           if ! url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
-            --title "$TITLE" --body-file "$DIR/body.md" "${draft[@]}"); then
-            push --delete "refs/heads/$BRANCH"
-            echo "::error::Could not open the pull request; $BRANCH is deleted again."
+            --title "$TITLE" --body-file "$RUNNER_TEMP/api-reference-body/body.md" "${draft[@]}"); then
+            # Unless it was opened after all.
+            if [ "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json url --jq length)" = 0 ]; then
+              git push --quiet origin --delete "refs/heads/$BRANCH"
+              echo "::error::Could not open the pull request; $BRANCH is deleted again."
+            else
+              echo "::error::gh pr create failed, but $BRANCH has an open pull request."
+            fi
             exit 1
           fi
           echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -160,5 +199,5 @@ jobs:
       - name: Report the generator's failure
         if: steps.check.outputs.draft == 'true'
         run: |
-          echo "::error::gen:api failed; the draft pull request has the end of its log and says how to finish it."
+          echo "::error::gen:api failed; the draft pull request has the end of its log and says how to finish it. Re-running this run changes nothing."
           exit 1
