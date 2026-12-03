@@ -23,6 +23,16 @@ yarn start
 - Branch off `main`, or off the version branch for a change to a released version (see [Versions](#versions)).
 - Fill out the PR template, including the related react-native-screens PR if the docs change follows a source change.
 
+## API reference pull requests
+
+`next`'s API reference comes from the library's `main`, never from an unmerged library change. To bring it up to date, run **api reference** from the Actions tab on `main` (`.github/workflows/api-reference.yml`), with the SHA of a commit on the library's `main`, or with none for its current tip. It runs `yarn gen:api --ref <sha>` and:
+
+- opens a pull request from `bot/api-reference-<sha>` when the reference changed, mentioning who merged the library pull request;
+- does nothing when only `api-reference.lock.json` would change;
+- opens a draft pull request with the end of the generator's log when `gen:api` fails. If the docs need a change (a new family in `plugins/typedoc-rns/feature-map.mts`, its page, a sidebar entry), check out the draft's branch, make the change, run `yarn gen:api --ref <sha>`, commit both and push, then mark it ready and rename it. If the library needs a fix, fix it there and close the draft; the run for that fix opens its own pull request. If the failure was temporary (a network error while fetching the library or its dependencies), close the draft, delete its branch and run again.
+
+A run for a commit that already has an open pull request does nothing, so it never overwrites fixes pushed to the branch. To start over, close the pull request and delete its branch. The pull request is opened with `GITHUB_TOKEN`, so the repository needs **Allow GitHub Actions to create and approve pull requests** (Settings → Actions → General), and its **docs publish** run waits for **Approve workflows to run**. `node scripts/api-reference-pr.mjs [--sha <sha>]` does the same locally up to a local branch, and pushes nothing.
+
 ## Versions
 
 Every version of the docs is a branch: `main` is `next`, the unreleased version, and each release line has its own branch (`5.x`, …). A version branch is cut from `main`, and only its content counts: `docs/`, `sidebars.js`, `api-reference.lock.json` and `static/`. The site is built from `main`'s code with every version's content (`yarn docs:assemble`), and each version is served under its own path: `/docs/5.x/…`, `/docs/next/…`. In the built site, `/docs/…` without a version redirects to the same page of the latest version.

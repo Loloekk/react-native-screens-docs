@@ -1,0 +1,164 @@
+# Opens a pull request that regenerates the API reference from a commit of the library's `main`;
+# when the generator fails, a draft pull request that says how to finish it. Started by hand from
+# the Actions tab for now. scripts/api-reference-pr.mjs prepares the branch; this file runs it and
+# publishes the result.
+#
+# Two jobs, so that the library's code — its package manager, dependencies and TypeDoc, run by
+# `gen:api` — never runs next to a token that can write: `generate` can only read and hands the
+# branch over as a git bundle; `publish` runs no code from the library, checks what it got and
+# only pushes and opens the pull request.
+name: api reference
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of a commit on react-native-screens' main; empty for main's current tip
+        required: false
+        type: string
+
+concurrency:
+  # Two runs for the same commit would race for its branch. Runs for different commits are
+  # independent, so they get their own groups: a shared one would keep only the newest waiting run.
+  # An empty input and main's tip given explicitly land in different groups; if both run at once,
+  # the second push is refused and that run fails, with no harm done.
+  group: api-reference-${{ inputs.sha || 'main' }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # `gh pr list` reads through GraphQL.
+      pull-requests: read
+    outputs:
+      result: ${{ steps.prepare.outputs.result }}
+      branch: ${{ steps.prepare.outputs.branch }}
+    steps:
+      # The pull request goes to `main`; a run started from another branch would base it elsewhere.
+      - name: Check the branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this workflow from main, not $GITHUB_REF_NAME."
+          exit 1
+
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # No dependency cache: the library's code runs later in this job and could change what the
+      # cache would save, and `docs publish` restores the same cache next to its write token.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Generate the API reference and prepare the branch
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+        run: node scripts/api-reference-pr.mjs --sha "$SHA" --out "$RUNNER_TEMP/api-reference-pr"
+
+      - name: Hand the branch over
+        if: steps.prepare.outputs.result == 'changes' || steps.prepare.outputs.result == 'failed'
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-reference-pr
+          path: ${{ runner.temp }}/api-reference-pr
+          retention-days: 7
+
+  publish:
+    needs: generate
+    if: needs.generate.outputs.result == 'changes' || needs.generate.outputs.result == 'failed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # The commit `generate` checked out, which the branch is made on.
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Get the branch
+        uses: actions/download-artifact@v4
+        with:
+          name: api-reference-pr
+          path: ${{ runner.temp }}/api-reference-pr
+
+      # The branch, its name and the body come from a job that ran the library's code, so the
+      # branch is checked rather than trusted: one commit on top of this checkout, touching only
+      # the generated files (none in a draft), with the subject the script writes. The title is
+      # taken from that commit; `result.json` is not used.
+      - name: Check the branch
+        id: check
+        env:
+          BRANCH: ${{ needs.generate.outputs.branch }}
+          DIR: ${{ runner.temp }}/api-reference-pr
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ $BRANCH =~ ^bot/api-reference-([0-9a-f]{40})$ ]] || fail "Unexpected branch name: $BRANCH"
+          sha=${BASH_REMATCH[1]}
+          git fetch --quiet "$DIR/branch.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
+          [ "$(git rev-parse "$BRANCH^")" = "$GITHUB_SHA" ] || fail "$BRANCH is not one commit on top of $GITHUB_SHA."
+          # Without rename detection a file moved into the reference also counts at its old path.
+          changed=$(git diff --no-renames --name-only "$GITHUB_SHA" "$BRANCH")
+          outside=$(grep -v -E '^(docs/.+/api-reference/.+|api-reference\.lock\.json)$' <<< "$changed" || true)
+          [ -z "$outside" ] || fail "$BRANCH changes files outside the API reference: $outside"
+          # Generated files are plain files: no symbolic links (120000), no submodules (160000).
+          if git diff --no-renames --raw "$GITHUB_SHA" "$BRANCH" | grep -q -E '^:[0-7]+ (120000|160000) '; then
+            fail "$BRANCH adds a symbolic link or a submodule."
+          fi
+          title=$(git log -1 --format=%s "$BRANCH")
+          if [ -z "$changed" ]; then
+            [ "$title" = "chore(docs): regenerate the API reference from react-native-screens@${sha:0:12} (gen:api failed)" ] ||
+              fail "Unexpected subject of an empty commit: $title"
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+          else
+            [ "$title" = "chore(docs): regenerate the API reference from react-native-screens@${sha:0:12}" ] ||
+              fail "Unexpected subject: $title"
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+
+      # A pull request opened with `GITHUB_TOKEN` needs "Allow GitHub Actions to create and approve
+      # pull requests" in the repository's Actions settings, and its workflows wait for "Approve
+      # workflows to run". The push starts no workflow. If the pull request cannot be opened, the
+      # branch is deleted again, so that the next run for the commit starts over.
+      - name: Push the branch and open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.generate.outputs.branch }}
+          TITLE: ${{ steps.check.outputs.title }}
+          DRAFT: ${{ steps.check.outputs.draft }}
+          DIR: ${{ runner.temp }}/api-reference-pr
+        run: |
+          # The checkout kept no credentials; the pushes get them for themselves only.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          push() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --quiet origin "$@"; }
+          push "refs/heads/$BRANCH:refs/heads/$BRANCH"
+          draft=()
+          if [ "$DRAFT" = true ]; then draft=(--draft); fi
+          if ! url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "$TITLE" --body-file "$DIR/body.md" "${draft[@]}"); then
+            push --delete "refs/heads/$BRANCH"
+            echo "::error::Could not open the pull request; $BRANCH is deleted again."
+            exit 1
+          fi
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The draft is open, but the reference is not regenerated until someone finishes it.
+      - name: Report the generator's failure
+        if: steps.check.outputs.draft == 'true'
+        run: |
+          echo "::error::gen:api failed; the draft pull request has the end of its log and says how to finish it."
+          exit 1
