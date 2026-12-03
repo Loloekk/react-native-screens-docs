@@ -1,13 +1,15 @@
 # Opens a pull request that regenerates the API reference from a commit of the library's `main`;
-# when the generator fails, a draft pull request that says how to finish it. Started by hand from
-# the Actions tab for now. scripts/api-reference-pr.mjs prepares the branch; this file runs it and
-# publishes the result.
+# when the generator fails, an issue that reports it and says what to do. The pull request closes
+# the issues it resolves when it is merged; a run with nothing to change closes them at once.
+# Started by hand from the Actions tab for now. scripts/api-reference-pr.mjs prepares the branch and
+# writes the text; this file runs it and publishes the result.
 #
-# Two jobs, so that the library's code — its package manager, dependencies and TypeDoc, run by
-# `gen:api` — never runs next to a token that can write: `generate` can only read and hands the
-# branch over as a git bundle. `publish` runs no code from the library and trusts nothing from
-# `generate`: it checks the files of the bundle's last commit, then writes the commit, its title and
-# the pull request's body itself, and pushes and opens that.
+# The library's code — its package manager, dependencies and TypeDoc, run by `gen:api` — runs only
+# in `generate`, which can only read and hands the branch over as a git bundle. `publish` and
+# `report` run no code from the library and trust nothing from `generate`: `publish` checks the
+# files of the bundle's last commit, then writes the commit, its title and the pull request's body
+# itself, and pushes and opens that; `report` writes the issue, or the comment that closes issues,
+# itself.
 name: api reference
 
 on:
@@ -40,6 +42,7 @@ jobs:
       pull-requests: read
     outputs:
       result: ${{ steps.prepare.outputs.result }}
+      sha: ${{ steps.prepare.outputs.sha }}
       branch: ${{ steps.prepare.outputs.branch }}
       attempt: ${{ github.run_attempt }}
     steps:
@@ -70,7 +73,8 @@ jobs:
           SHA: ${{ inputs.sha }}
         run: node scripts/api-reference-pr.mjs --sha "$SHA" --out "$RUNNER_TEMP/api-reference-pr"
 
-      - name: Hand the branch over
+      # The branch for `publish`, or the log for `report`.
+      - name: Hand the result over
         if: steps.prepare.outputs.result == 'changes' || steps.prepare.outputs.result == 'failed'
         uses: actions/upload-artifact@v4
         with:
@@ -80,15 +84,17 @@ jobs:
 
   publish:
     needs: generate
-    if: needs.generate.outputs.result == 'changes' || needs.generate.outputs.result == 'failed'
+    if: needs.generate.outputs.result == 'changes'
     runs-on: ubuntu-latest
     cache-mode: none
     permissions:
       contents: write
       pull-requests: write
+      # The pull request's body closes the failure issues the commit resolves.
+      issues: read
     steps:
       # "Re-run failed jobs" re-runs only this job, with what an earlier attempt of `generate` left,
-      # which may be a draft someone closed since.
+      # against a `main` that may have moved since.
       - name: Check the attempt
         if: needs.generate.outputs.attempt != github.run_attempt
         run: |
@@ -113,8 +119,8 @@ jobs:
           path: ${{ runner.temp }}/api-reference-pr
 
       # Only the files of the bundle's last commit are taken, and checked: generated pages only (no
-      # dotfiles), as plain files, and for changes exactly the lock `gen:api --ref <sha>` writes.
-      # The commit's message, author and parents are not used.
+      # dotfiles), as plain files, and exactly the lock `gen:api --ref <sha>` writes. The commit's
+      # message, author and parents are not used.
       - name: Check the branch
         id: check
         env:
@@ -137,32 +143,21 @@ jobs:
           raw=$(git diff --no-renames --raw "$GITHUB_SHA" "$tree")
           modes=$(awk '$2 != "100644" && $2 != "000000"' <<< "$raw")
           [ -z "$modes" ] || fail "$BRANCH has a file that is not a plain file: $modes"
-          if [ -z "$changed" ]; then
-            echo "draft=true" >> "$GITHUB_OUTPUT"
-            echo "title=chore(docs): regenerate the API reference from react-native-screens@${sha:0:12} (gen:api failed)" >> "$GITHUB_OUTPUT"
-          else
-            expected='{ repository: "https://github.com/software-mansion/react-native-screens", commit: $sha }'
-            git show "$tree:api-reference.lock.json" | jq -e --arg sha "$sha" ". == $expected" > /dev/null ||
-              fail "$BRANCH's api-reference.lock.json is not the one gen:api writes for $sha."
-            echo "draft=false" >> "$GITHUB_OUTPUT"
-            echo "title=chore(docs): regenerate the API reference from react-native-screens@${sha:0:12}" >> "$GITHUB_OUTPUT"
-          fi
+          [ -n "$changed" ] || fail "$BRANCH changes nothing."
+          expected='{ repository: "https://github.com/software-mansion/react-native-screens", commit: $sha }'
+          git show "$tree:api-reference.lock.json" | jq -e --arg sha "$sha" ". == $expected" > /dev/null ||
+            fail "$BRANCH's api-reference.lock.json is not the one gen:api writes for $sha."
+          echo "title=chore(docs): regenerate the API reference from react-native-screens@${sha:0:12}" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
 
       # The body is written here from the library's data, which the script checks again (the commit
-      # is on `main` and contains the lock's); only a draft's log comes from `generate`, quoted in
-      # a code block.
+      # is on `main` and contains the lock's), and from the docs repository's issues.
       - name: Write the body
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.check.outputs.sha }}
-          DRAFT: ${{ steps.check.outputs.draft }}
-          DIR: ${{ runner.temp }}/api-reference-pr
-        run: |
-          log=()
-          if [ "$DRAFT" = true ]; then log=(--log "$DIR/gen-api.log"); fi
-          node scripts/api-reference-pr.mjs --body-only --sha "$SHA" --out "$RUNNER_TEMP/api-reference-body" "${log[@]}"
+        run: node scripts/api-reference-pr.mjs --write pr-body --sha "$SHA" --out "$RUNNER_TEMP/api-reference-body"
 
       # A pull request opened with `GITHUB_TOKEN` needs "Allow GitHub Actions to create and approve
       # pull requests" in the repository's Actions settings, and its workflows wait for "Approve
@@ -175,7 +170,6 @@ jobs:
           BRANCH: ${{ needs.generate.outputs.branch }}
           TREE: ${{ steps.check.outputs.tree }}
           TITLE: ${{ steps.check.outputs.title }}
-          DRAFT: ${{ steps.check.outputs.draft }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
@@ -190,10 +184,8 @@ jobs:
             echo "::error::Could not create $BRANCH; if it exists, an earlier run already opened its pull request, and this one changes nothing."
             exit 1
           fi
-          draft=()
-          if [ "$DRAFT" = true ]; then draft=(--draft); fi
           if ! url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
-            --title "$TITLE" --body-file "$RUNNER_TEMP/api-reference-body/body.md" "${draft[@]}"); then
+            --title "$TITLE" --body-file "$RUNNER_TEMP/api-reference-body/body.md"); then
             # Unless it was opened after all (a fork's pull request from a branch of the same name
             # does not count); and only while the branch is still the commit pushed here.
             open=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open \
@@ -208,9 +200,86 @@ jobs:
           fi
           echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # The draft is open, but the reference is not regenerated until someone finishes it.
-      - name: Report the generator's failure
-        if: steps.check.outputs.draft == 'true'
+  report:
+    needs: generate
+    if: needs.generate.outputs.result == 'failed' || needs.generate.outputs.result == 'no-changes'
+    runs-on: ubuntu-latest
+    cache-mode: none
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # "Re-run failed jobs" re-runs only this job, which would report what an earlier attempt of
+      # `generate` found once more.
+      - name: Check the attempt
+        if: needs.generate.outputs.attempt != github.run_attempt
         run: |
-          echo "::error::gen:api failed; the draft pull request has the end of its log and says how to finish it."
+          echo "::error::This job would report what an earlier attempt found; re-run all jobs instead."
           exit 1
+
+      # The commit is the one `generate` resolved an empty input to; the script checks it again.
+      - name: Check the commit
+        id: check
+        env:
+          SHA: ${{ needs.generate.outputs.sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || fail "Unexpected commit: $SHA"
+          input=${INPUT_SHA//[[:space:]]/}
+          [ -z "$input" ] || [ "$input" = "$SHA" ] || fail "$SHA is not the commit asked for, $input."
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Get the log
+        if: needs.generate.outputs.result == 'failed'
+        uses: actions/download-artifact@v4
+        with:
+          name: api-reference-pr
+          path: ${{ runner.temp }}/api-reference-pr
+
+      # One issue per commit: a run that fails again for it adds a comment with its log. Only the
+      # log comes from `generate`, quoted in a code block.
+      - name: Open the issue
+        if: needs.generate.outputs.result == 'failed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.check.outputs.sha }}
+          DIR: ${{ runner.temp }}/api-reference-pr
+        run: |
+          out=$RUNNER_TEMP/api-reference-issue
+          node scripts/api-reference-pr.mjs --write issue --sha "$SHA" --log "$DIR/gen-api.log" --out "$out"
+          existing=$(jq -r '.existing // empty' "$out/issue.json")
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$out/comment.md" > /dev/null
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$existing"
+          else
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$(jq -r .title "$out/issue.json")" --body-file "$out/issue.md")
+          fi
+          echo "gen:api failed: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::error::gen:api failed; $url has the end of its log and says what to do."
+          exit 1
+
+      # The reference generated from the commit is the one `main` has, so a failure issue for it or
+      # an earlier commit has nothing left to wait for.
+      - name: Close the issues it resolves
+        if: needs.generate.outputs.result == 'no-changes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          out=$RUNNER_TEMP/api-reference-resolved
+          node scripts/api-reference-pr.mjs --write resolved --sha "$SHA" --out "$out"
+          for number in $(jq -r '.[]' "$out/resolved.json"); do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" --reason completed --comment "$(cat "$out/close.md")"
+            echo "Closed #$number" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

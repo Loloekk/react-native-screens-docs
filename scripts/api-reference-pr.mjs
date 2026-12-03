@@ -1,41 +1,50 @@
 // `node scripts/api-reference-pr.mjs [--sha <sha>] [--out <folder>] [--repo <owner/name>]` —
 // prepares a pull request that brings the API reference up to a commit of the library's `main`.
-// `.github/workflows/api-reference.yml` runs it and then pushes and opens what it prepared; run
-// locally, it changes only the local repository and pushes nothing.
+// `.github/workflows/api-reference.yml` runs it and then publishes what it prepared: the pull
+// request, or an issue when `gen:api` fails. Run locally, it changes only the local repository and
+// pushes nothing.
 //
-//   --sha        a full commit SHA on the library's `main`; without it, `main`'s current tip
-//   --out        where the result goes (default: a new temporary folder, printed at the end)
-//   --repo       the docs repository the pull request is for (default: `$GITHUB_REPOSITORY`, else
-//                software-mansion/react-native-screens-docs); its branches and pull requests are
-//                read to skip a commit that already has one
-//   --body-only  only check `--sha` and write the pull request's body to `--out`: a draft's with
-//                the end of `--log`, else the regenerated reference's. The workflow writes the body
-//                this way in the job that publishes, rather than taking it from the one that ran
-//                `gen:api`. Changes nothing in the repository.
+//   --sha     a full commit SHA on the library's `main`; without it, `main`'s current tip
+//   --out     where the result goes (default: a new temporary folder, printed at the end)
+//   --repo    the docs repository the pull request is for (default: `$GITHUB_REPOSITORY`, else
+//             software-mansion/react-native-screens-docs); its branches, pull requests and issues
+//             are read
+//   --write   only check `--sha` and write text for the workflow to `--out`, changing nothing:
+//               pr-body   `body.md`, the pull request's body; it closes the issues the commit
+//                         resolves
+//               issue     with `--log`, the failure's issue: `issue.json` (`title`, and `existing`,
+//                         the number of an open issue for the commit, or null), `issue.md` for a
+//                         new issue and `comment.md` for the existing one
+//               resolved  `resolved.json`, the open issues the commit resolves, and `close.md`, the
+//                         comment that closes them
+//             The workflow writes them this way in the jobs that publish, rather than taking them
+//             from the one that ran `gen:api`.
 //
-// It runs `yarn gen:api --ref <sha>` on the checked-out commit and commits the result on a new
-// local branch, `bot/api-reference-<sha>`, without leaving the current branch. The result is one of:
+// It runs `yarn gen:api --ref <sha>` on the checked-out commit. The result is one of:
 //
-//   changes     the reference changed: a commit with it, for a pull request
-//   failed      `gen:api` failed: an empty commit, for a draft pull request someone finishes on its
-//               branch (the body says how)
-//   no-changes  nothing changed but the lock file's commit: no branch, no pull request
+//   changes     the reference changed: a commit with it on a new local branch,
+//               `bot/api-reference-<sha>`, made without leaving the current branch
+//   failed      `gen:api` failed: no branch, and the generated files as they were
+//   no-changes  nothing changed but the lock file's commit: no branch
 //   handled     the docs repository already has an open pull request from the branch: nothing to do
 //
-// `--out` gets `result.json` (`result`, `sha`, `branch`, `base`, and for a pull request `title` and
-// `draft`); after `gen:api` ran, `gen-api.log`; for `changes` and `failed`, `body.md` and
-// `branch.bundle`, the branch as a git bundle on top of `base`. On GitHub Actions `result` and
-// `branch` are also step outputs. Anything else ends the run with status 1 and the generated files
-// as they were: a SHA that is not on the library's `main` or does not contain the lock's, a checkout
-// whose lock is not `main`'s, a branch that exists without an open pull request, staged changes,
-// uncommitted changes in `docs/` or the lock, files changed outside the API reference (left as they
-// are).
+// `--out` gets `result.json` (`result`, `sha`, `branch`, `base`, and for `changes` `title`); after
+// `gen:api` ran, `gen-api.log`; for `changes`, `branch.bundle`, the branch as a git bundle on top of
+// `base`. On GitHub Actions `result`, `sha` and `branch` are also step outputs. Anything else ends
+// the run with status 1 and the generated files as they were: a SHA that is not on the library's
+// `main` or does not contain the lock's, a checkout whose lock is not `main`'s, a branch that exists
+// without an open pull request, staged changes, uncommitted changes in `docs/` or the lock, files
+// changed outside the API reference (left as they are).
+//
+// An issue for a failed commit is resolved by any commit that contains it and generates: the
+// reference is generated from the library's whole tree, so that commit's reference has what the
+// failed one changed. Whether the fix was in the docs or in the library does not matter.
 //
 // `gen:api` runs the library's code (its package manager and dependencies). It gets an environment
 // without tokens or the files through which an Actions step reports results, and on Actions what it
 // prints cannot run workflow commands. That only makes misuse harder: on Actions the boundary is
-// the workflow's split into a job that runs this script with a read-only token and one that checks
-// the branch, writes the commit and the body itself and publishes them.
+// the workflow's split into a job that runs this script with a read-only token and jobs that check
+// what it prepared, write the commit and the text themselves and publish them.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -60,9 +69,13 @@ const BOT = {
   name: 'github-actions[bot]',
   email: '41898282+github-actions[bot]@users.noreply.github.com',
 };
-/** How much of `gen:api`'s output a failed run's pull request quotes: lines, then characters. */
+/** How much of `gen:api`'s output a failed run's issue quotes: lines, then characters. */
 const LOG_TAIL_LINES = 40;
 const LOG_TAIL_CHARS = 20_000;
+/** The first line of a failure's issue, which says what commit it is for. */
+const ISSUE_MARKER = commit => `<!-- api-reference-failure: ${commit} -->`;
+const ISSUE_MARKER_PATTERN = /^<!-- api-reference-failure: ([0-9a-f]{40}) -->$/;
+const WRITES = ['pr-body', 'issue', 'resolved'];
 /** What `gen:api` must not see: tokens, and the files an Actions step writes results into. */
 const HIDDEN_FROM_GEN_API = [
   'GH_TOKEN',
@@ -127,7 +140,7 @@ const {
     sha: shaArg,
     out: outArg,
     repo: repoArg,
-    'body-only': bodyOnly,
+    write,
     log: logArg,
   },
 } = (() => {
@@ -137,7 +150,7 @@ const {
         sha: { type: 'string' },
         out: { type: 'string' },
         repo: { type: 'string' },
-        'body-only': { type: 'boolean' },
+        write: { type: 'string' },
         log: { type: 'string' },
       },
     });
@@ -146,13 +159,18 @@ const {
   }
 })();
 
-if (logArg !== undefined && !bodyOnly) exit('--log goes with --body-only.');
-if (bodyOnly && !outArg) exit('--body-only needs --out.');
+if (write !== undefined && !WRITES.includes(write)) {
+  exit(`--write takes ${WRITES.join(', ')}, not "${write}".`);
+}
+if (write && !outArg) exit('--write needs --out.');
+if ((write === 'issue') !== (logArg !== undefined)) {
+  exit('--write issue needs --log, and --log goes only with it.');
+}
 
 const repo = repoArg || process.env.GITHUB_REPOSITORY || DOCS;
-// Outside the real docs repository (a fork testing the workflow) the pull request must not notify
-// the people who merged library pull requests, nor add "mentioned this" to those pull requests'
-// timelines, so mentions and references are written as code.
+// Outside the real docs repository (a fork testing the workflow) the pull request and the issue must
+// not notify the people who merged library pull requests, nor add "mentioned this" to those pull
+// requests' timelines, so mentions and references are written as code.
 const notify = repo === DOCS;
 
 // An empty `--sha`, as the workflow passes when its input is left empty, means `main`'s tip.
@@ -273,55 +291,84 @@ const runUrl =
   process.env.GITHUB_RUN_ID &&
   `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
 
-/**
- * The pull request's body: a draft's, with the end of `gen:api`'s log, when `logFile` is given.
- * The log may hold anything the library's code printed, so it goes into a code block.
- */
-function body(logFile) {
-  const generated = logFile === undefined;
-  const logTail = generated
-    ? ''
-    : readFileSync(logFile, 'utf8')
-        // Terminal escape sequences, in case a tool writes them into a pipe anyway.
-        .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
-        .trimEnd()
-        .split('\n')
-        // Yarn's log groups for the job's log.
-        .filter(line => !/^::(end)?group::/.test(line))
-        .slice(-LOG_TAIL_LINES)
-        .join('\n')
-        // GitHub refuses a body over 65536 characters.
-        .slice(-LOG_TAIL_CHARS);
+/** The end of `gen:api`'s log. It may hold anything the library's code printed. */
+function logTail(logFile) {
+  return (
+    readFileSync(logFile, 'utf8')
+      // Terminal escape sequences, in case a tool writes them into a pipe anyway.
+      .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+      .trimEnd()
+      .split('\n')
+      // Yarn's log groups for the job's log.
+      .filter(line => !/^::(end)?group::/.test(line))
+      .slice(-LOG_TAIL_LINES)
+      .join('\n')
+      // GitHub refuses a body over 65536 characters.
+      .slice(-LOG_TAIL_CHARS)
+  );
+}
 
+const quietNote = notify
+  ? []
+  : [
+      `> Test run outside ${DOCS}: library pull requests and people are written as code, so nothing is linked or notified.`,
+      '',
+    ];
+
+/**
+ * The open failure issues of the docs repository: opened by the workflow, which no one else can
+ * be, and with the marker as their first line. A marker further down, such as one the library's
+ * code printed into the quoted log, does not count.
+ */
+function failureIssues() {
+  return gh(
+    'api',
+    '--paginate',
+    `repos/${repo}/issues?state=open&creator=${encodeURIComponent(BOT.name)}&per_page=100`,
+    '--jq',
+    `.[] | select(.pull_request | not) | select(.user.login == "${BOT.name}") | {number, first: ((.body // "") | split("\n") | .[0])}`,
+  )
+    .split('\n')
+    .filter(Boolean)
+    .flatMap(line => {
+      const { number, first } = JSON.parse(line);
+      const match = ISSUE_MARKER_PATTERN.exec(first.trim());
+      return match ? [{ number, commit: match[1] }] : [];
+    })
+    .sort((a, b) => a.number - b.number);
+}
+
+/** The open failure issues whose commit `sha` is or contains. */
+function resolvedIssues() {
+  return failureIssues().filter(({ commit }) => {
+    if (commit === sha) return true;
+    try {
+      const status = run('gh', [
+        'api',
+        `repos/${LIBRARY}/compare/${commit}...${sha}`,
+        '--jq',
+        '.status',
+      ]);
+      return status === 'ahead' || status === 'identical';
+    } catch {
+      // A commit GitHub no longer finds is resolved by no one; the issue is closed by hand.
+      return false;
+    }
+  });
+}
+
+/** The pull request's body; it closes the issues the commit resolves when it is merged. */
+function prBody() {
+  const closes = resolvedIssues().map(({ number }) => `Closes #${number}`);
   return [
     '## Summary',
     '',
-    ...(notify
-      ? []
-      : [
-          `> Test run outside ${DOCS}: library pull requests and people are written as code, so nothing is linked or notified.`,
-          '',
-        ]),
-    generated
-      ? `Regenerates the API reference from ${commitLink} on the library's \`main\`: ${compareLink} since the reference on \`main\`. ${latest}`
-      : `\`yarn gen:api --ref ${sha}\` failed for ${commitLink} on the library's \`main\` (${compareLink} since the reference on \`main\`), so this draft has no generated changes yet. ${latest}`,
+    ...quietNote,
+    `Regenerates the API reference from ${commitLink} on the library's \`main\`: ${compareLink} since the reference on \`main\`. ${latest}`,
     ...(runUrl
       ? ['', `Prepared by the **api reference** workflow: ${runUrl}`]
       : []),
-    ...(generated
-      ? []
-      : [
-          '',
-          `The end of the log (the whole log is in the run):`,
-          '',
-          codeBlock(logTail),
-          '',
-          'To finish it:',
-          '',
-          `- If the docs need a change (a new family in \`plugins/typedoc-rns/feature-map.mts\`, its page, a sidebar entry, a generator fix): check out \`${branch}\`, make the change, run \`yarn gen:api --ref ${sha}\`, commit both, push, mark the pull request ready and rename it.`,
-          '- If the library needs a fix: fix it there. The run for that merge prepares its own pull request, and this one can be closed.',
-          '- If the failure was temporary (a network error while fetching the library or its dependencies): close this pull request, delete its branch and run the workflow again.',
-        ]),
+    ...(closes.length > 0 ? ['', ...closes] : []),
     '',
     '## Related main repo PR',
     '',
@@ -338,13 +385,75 @@ function body(logFile) {
   ].join('\n');
 }
 
-if (bodyOnly) {
+/** The failure's issue, with the end of the log in a code block. */
+function issueBody(logFile) {
+  return [
+    ISSUE_MARKER(sha),
+    ...quietNote,
+    `\`yarn gen:api --ref ${sha}\` failed for ${commitLink} on the library's \`main\` (${compareLink} since the reference on \`main\`), so the API reference is not regenerated. ${latest}`,
+    '',
+    ...(runUrl ? [`The run: ${runUrl}`, ''] : []),
+    'The end of the log (the whole log is in the run):',
+    '',
+    codeBlock(logTail(logFile)),
+    '',
+    '## What to do',
+    '',
+    "- If the docs need a change (a generator fix, a new family in `plugins/typedoc-rns/feature-map.mts`): make it in a pull request of its own to `main`, without generated files. Pull requests are squashed, so it stays a commit that can be cherry-picked to a version branch alone. Once it is merged, run **api reference** again for this commit. A new family's page and sidebar entry come after the regenerated reference, in a pull request of their own.",
+    '- If the library needs a fix: fix it there, then run **api reference** for the merged fix.',
+    '- If the failure was temporary (a network error while fetching the library or its dependencies): run **api reference** again.',
+    '',
+    'The pull request that regenerates the reference from this commit or a later one closes this issue when it is merged. A run that finds nothing to change closes it at once.',
+    '',
+  ].join('\n');
+}
+
+/** What a run that fails again for the same commit adds to its issue. */
+function commentBody(logFile) {
+  return [
+    `\`yarn gen:api --ref ${sha}\` failed again${runUrl ? `: ${runUrl}` : '.'}`,
+    '',
+    codeBlock(logTail(logFile)),
+    '',
+  ].join('\n');
+}
+
+/** What closes the issues a run with nothing to change resolves. */
+function closeBody() {
+  return [
+    `The API reference generated from ${commitLink}, which contains the commit of this issue, is the one \`main\` has; nothing is left to regenerate.${runUrl ? ` The run: ${runUrl}` : ''}`,
+    '',
+  ].join('\n');
+}
+
+if (write) {
   const out = resolve(callerDir, outArg);
   mkdirSync(out, { recursive: true });
-  writeFileSync(
-    join(out, 'body.md'),
-    body(logArg === undefined ? undefined : resolve(callerDir, logArg)),
-  );
+  if (write === 'pr-body') {
+    writeFileSync(join(out, 'body.md'), prBody());
+  } else if (write === 'issue') {
+    const log = resolve(callerDir, logArg);
+    const existing = failureIssues().find(({ commit }) => commit === sha);
+    writeFileSync(
+      join(out, 'issue.json'),
+      `${JSON.stringify(
+        {
+          title: `API reference: gen:api failed for react-native-screens@${short}`,
+          existing: existing?.number ?? null,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    writeFileSync(join(out, 'issue.md'), issueBody(log));
+    writeFileSync(join(out, 'comment.md'), commentBody(log));
+  } else {
+    writeFileSync(
+      join(out, 'resolved.json'),
+      `${JSON.stringify(resolvedIssues().map(({ number }) => number))}\n`,
+    );
+    writeFileSync(join(out, 'close.md'), closeBody());
+  }
   process.exit(0);
 }
 
@@ -422,12 +531,12 @@ function finish(result, extra = {}) {
   if (process.env.GITHUB_OUTPUT) {
     appendFileSync(
       process.env.GITHUB_OUTPUT,
-      `result=${result}\nbranch=${branch}\n`,
+      `result=${result}\nsha=${sha}\nbranch=${branch}\n`,
     );
   }
   const line = {
     changes: `The API reference changed; the pull request is prepared on \`${branch}\`.`,
-    failed: `\`yarn gen:api --ref ${sha}\` failed; a draft pull request is prepared on \`${branch}\`.`,
+    failed: `\`yarn gen:api --ref ${sha}\` failed; its log is in gen-api.log.`,
     'no-changes': `The API reference generated from ${LIBRARY}@${short} is the same as the checked-out one; nothing to do.`,
     handled: `${repo} already has a pull request from \`${branch}\`: ${extra.pullRequest}`,
   }[result];
@@ -535,20 +644,19 @@ if (generated) {
     );
   }
 } else {
-  // What a failed run wrote half way is not part of the draft.
+  // What a failed run wrote half way is not kept.
   restoreGenerated(changedGenerated);
+  finish('failed');
 }
 
-if (generated && changedGenerated.every(file => file === LOCK_FILE)) {
+if (changedGenerated.every(file => file === LOCK_FILE)) {
   // The lock records the new commit after every run; on its own that is no reason for a pull
   // request, and the next one that changes the reference moves it.
   restoreGenerated(changedGenerated);
   finish('no-changes');
 }
 
-const title = generated
-  ? `chore(docs): regenerate the API reference from react-native-screens@${short}`
-  : `chore(docs): regenerate the API reference from react-native-screens@${short} (gen:api failed)`;
+const title = `chore(docs): regenerate the API reference from react-native-screens@${short}`;
 
 // The commit is made on the new branch, which is then left: the working tree ends where it began.
 // Only the generated paths are staged, and nothing else was staged before.
@@ -569,7 +677,7 @@ const startingBranch = (() => {
 let commitError;
 git('switch', '--quiet', '-c', branch);
 try {
-  if (generated) git('--literal-pathspecs', 'add', '--', ...changedGenerated);
+  git('--literal-pathspecs', 'add', '--', ...changedGenerated);
   // The bot's commit does not run the user's hooks or signing, so it is the same everywhere.
   run(
     'git',
@@ -579,7 +687,6 @@ try {
       'commit',
       '--quiet',
       '--no-verify',
-      ...(generated ? [] : ['--allow-empty']),
       '-m',
       title,
     ],
@@ -606,6 +713,4 @@ git(
   `^${base}`,
 );
 
-writeFileSync(join(out, 'body.md'), body(generated ? undefined : logFile));
-
-finish(generated ? 'changes' : 'failed', { title, draft: !generated });
+finish('changes', { title });
