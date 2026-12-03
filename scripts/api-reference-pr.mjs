@@ -25,10 +25,11 @@
 // `--out` gets `result.json` (`result`, `sha`, `branch`, `base`, and for a pull request `title` and
 // `draft`); after `gen:api` ran, `gen-api.log`; for `changes` and `failed`, `body.md` and
 // `branch.bundle`, the branch as a git bundle on top of `base`. On GitHub Actions `result` and
-// `branch` are also step outputs. Anything else ends the run with status 1 and the checkout as it
-// was: a SHA that is not on the library's `main` or is older than the lock's, a branch that exists
-// without an open pull request, staged changes, uncommitted changes in `docs/` or the lock, files
-// written outside the API reference.
+// `branch` are also step outputs. Anything else ends the run with status 1 and the generated files
+// as they were: a SHA that is not on the library's `main` or does not contain the lock's, a checkout
+// whose lock is not `main`'s, a branch that exists without an open pull request, staged changes,
+// uncommitted changes in `docs/` or the lock, files changed outside the API reference (left as they
+// are).
 //
 // `gen:api` runs the library's code (its package manager and dependencies). It gets an environment
 // without tokens or the files through which an Actions step reports results, and on Actions what it
@@ -199,6 +200,25 @@ const sincePrevious = gh(
 if (sincePrevious !== 'ahead' && sincePrevious !== 'identical') {
   exit(
     `${sha} does not contain ${previous}, which ${LOCK_FILE} records (compared with it, it is "${sincePrevious}"); generating from it would take the API reference back.`,
+  );
+}
+
+// The checkout must have the reference `main` has now. A re-run of an earlier run checks out that
+// run's commit, and would open a pull request against a reference that has moved on since.
+const mainLock = JSON.parse(
+  Buffer.from(
+    gh(
+      'api',
+      `repos/${repo}/contents/${LOCK_FILE}?ref=main`,
+      '--jq',
+      '.content',
+    ),
+    'base64',
+  ).toString('utf8'),
+).commit;
+if (mainLock !== previous) {
+  exit(
+    `${repo}'s main has the API reference from ${mainLock}, this checkout from ${previous}; run from an up-to-date main (on Actions, start a new run rather than re-running an old one).`,
   );
 }
 
@@ -493,7 +513,8 @@ const generated = await new Promise(done => {
     });
   }
   const finish = (text, ok) => {
-    if (resume) console.log(`::${resume}::`);
+    // On a line of its own, in case the output ended mid-line.
+    if (resume) console.log(`\n::${resume}::`);
     end(text, ok);
   };
   child.on('error', error => finish(`${error.message}\n`, false));
