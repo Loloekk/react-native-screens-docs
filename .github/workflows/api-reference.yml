@@ -9,7 +9,8 @@
 # `report` run no code from the library and trust nothing from `generate`: `publish` checks the
 # files of the bundle's last commit, then writes the commit, its title and the pull request's body
 # itself, and pushes and opens that; `report` writes the issue, or the comment that closes issues,
-# itself.
+# itself. Whether `gen:api` failed or found nothing to change, `report` cannot check without running
+# it again: a forged result can open, comment on or close a failure issue, and nothing more.
 name: api reference
 
 on:
@@ -21,10 +22,11 @@ on:
         type: string
 
 concurrency:
-  # Two runs for the same commit would race for its branch. Runs for different commits are
-  # independent, so they get their own groups: a shared one would keep only the newest waiting run.
-  # An empty input and main's tip given explicitly land in different groups; if both run at once,
-  # the second push is refused and that run fails, with no harm done.
+  # Two runs for the same commit would race for its branch and its issue. Runs for different commits
+  # are independent, so they get their own groups: a shared one would keep only the newest waiting
+  # run. An empty input and main's tip given explicitly land in different groups; if both run at
+  # once, the second push is refused and that run fails, or both open an issue for the commit (later
+  # runs comment on the first, and both close together).
   group: api-reference-${{ inputs.sha || 'main' }}
   cancel-in-progress: false
 
@@ -46,12 +48,22 @@ jobs:
       branch: ${{ steps.prepare.outputs.branch }}
       attempt: ${{ github.run_attempt }}
     steps:
-      # The pull request goes to `main`; a run started from another branch would base it elsewhere.
+      # The pull request goes to `main`, made with `main`'s current code: a run started from another
+      # branch would base it elsewhere, and a re-run of an old run would use the code `main` had
+      # then, before a fix to the docs, say.
       - name: Check the branch
-        if: github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::error::Run this workflow from main, not $GITHUB_REF_NAME."
-          exit 1
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Run this workflow from main, not $GITHUB_REF_NAME."
+            exit 1
+          fi
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "::error::main has moved on since this run started, from $GITHUB_SHA to $main; start a new run rather than re-running this one."
+            exit 1
+          fi
 
       - name: Check out
         uses: actions/checkout@v4
@@ -98,7 +110,7 @@ jobs:
       - name: Check the attempt
         if: needs.generate.outputs.attempt != github.run_attempt
         run: |
-          echo "::error::This job would publish what an earlier attempt prepared; re-run all jobs instead."
+          echo "::error::This job would publish what an earlier attempt prepared; start a new run instead."
           exit 1
 
       # The commit `generate` checked out, which the branch is made on.
@@ -214,7 +226,7 @@ jobs:
       - name: Check the attempt
         if: needs.generate.outputs.attempt != github.run_attempt
         run: |
-          echo "::error::This job would report what an earlier attempt found; re-run all jobs instead."
+          echo "::error::This job would report what an earlier attempt found; start a new run instead."
           exit 1
 
       # The commit is the one `generate` resolved an empty input to; the script checks it again.
@@ -270,7 +282,7 @@ jobs:
           exit 1
 
       # The reference generated from the commit is the one `main` has, so a failure issue for it or
-      # an earlier commit has nothing left to wait for.
+      # for a commit it contains has nothing left to wait for.
       - name: Close the issues it resolves
         if: needs.generate.outputs.result == 'no-changes'
         env:

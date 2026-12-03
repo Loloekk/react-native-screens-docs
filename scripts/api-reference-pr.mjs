@@ -44,7 +44,9 @@
 // without tokens or the files through which an Actions step reports results, and on Actions what it
 // prints cannot run workflow commands. That only makes misuse harder: on Actions the boundary is
 // the workflow's split into a job that runs this script with a read-only token and jobs that check
-// what it prepared, write the commit and the text themselves and publish them.
+// what it prepared, write the commit and the text themselves and publish them. Whether `gen:api`
+// failed or found nothing to change cannot be checked without running it again; a forged result
+// can open, comment on or close a failure issue, and nothing more.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -222,8 +224,13 @@ if (sincePrevious !== 'ahead' && sincePrevious !== 'identical') {
 }
 
 // The checkout must have the reference `main` has now. A re-run of an earlier run checks out that
-// run's commit, and would open a pull request against a reference that has moved on since.
-const mainLock = JSON.parse(
+// run's commit, and would open a pull request against a reference that has moved on since. An
+// issue does not depend on it: a failure, or a commit that generates, is what it is whatever
+// `main` has, and on Actions `report` may run after another pull request moved the reference.
+const checksMain = write === undefined || write === 'pr-body';
+const mainLock =
+  checksMain &&
+  JSON.parse(
   Buffer.from(
     gh(
       'api',
@@ -234,7 +241,7 @@ const mainLock = JSON.parse(
     'base64',
   ).toString('utf8'),
 ).commit;
-if (mainLock !== previous) {
+if (checksMain && mainLock !== previous) {
   exit(
     `${repo}'s main has the API reference from ${mainLock}, this checkout from ${previous}; run from an up-to-date main (on Actions, start a new run rather than re-running an old one).`,
   );
@@ -316,8 +323,9 @@ const quietNote = notify
     ];
 
 /**
- * The open failure issues of the docs repository: opened by the workflow, which no one else can
- * be, and with the marker as their first line. A marker further down, such as one the library's
+ * The open failure issues of the docs repository: opened by `github-actions[bot]`, which only a
+ * workflow of the repository with `issues: write` can be (today only this one), and with the
+ * marker as their first line. A marker further down, such as one the library's
  * code printed into the quoted log, does not count.
  */
 function failureIssues() {
@@ -350,9 +358,11 @@ function resolvedIssues() {
         '.status',
       ]);
       return status === 'ahead' || status === 'identical';
-    } catch {
-      // A commit GitHub no longer finds is resolved by no one; the issue is closed by hand.
-      return false;
+    } catch (error) {
+      // A commit GitHub no longer finds is resolved by no one; the issue is closed by hand. Any
+      // other error (a rate limit, a timeout) must not drop a closing silently.
+      if (/HTTP (404|422)/.test(failure(error))) return false;
+      exit(`Could not compare ${commit} with ${sha}:\n${failure(error)}`);
     }
   });
 }
@@ -399,11 +409,11 @@ function issueBody(logFile) {
     '',
     '## What to do',
     '',
-    "- If the docs need a change (a generator fix, a new family in `plugins/typedoc-rns/feature-map.mts`): make it in a pull request of its own to `main`, without generated files. Pull requests are squashed, so it stays a commit that can be cherry-picked to a version branch alone. Once it is merged, run **api reference** again for this commit. A new family's page and sidebar entry come after the regenerated reference, in a pull request of their own.",
-    '- If the library needs a fix: fix it there, then run **api reference** for the merged fix.',
-    '- If the failure was temporary (a network error while fetching the library or its dependencies): run **api reference** again.',
+    "- If the docs need a change (a generator fix, a new family in `plugins/typedoc-rns/feature-map.mts`): make it in a pull request of its own to `main`, without generated files. Pull requests are squashed, so it stays a commit that can be cherry-picked to a version branch alone. Once it is merged, start a new run of **api reference** for this commit (Run workflow; a re-run of this one uses the code `main` had before the fix and stops). A new family's page and sidebar entry come after the regenerated reference, in a pull request of their own.",
+    '- If the library needs a fix: fix it there, then start a run of **api reference** for the merged fix.',
+    '- If the failure was temporary (a network error while fetching the library or its dependencies): start a new run of **api reference**.',
     '',
-    'The pull request that regenerates the reference from this commit or a later one closes this issue when it is merged. A run that finds nothing to change closes it at once.',
+    "A pull request the workflow opens from now on for this commit, or for one that contains it, closes this issue when it is merged; a run for such a commit that finds nothing to change closes it at once. Otherwise, close it by hand.",
     '',
   ].join('\n');
 }
@@ -517,7 +527,7 @@ if (outIsInRepo && (outInRepo === '' || /^docs(\/|$)/.test(outInRepo))) {
 }
 mkdirSync(out, { recursive: true });
 // A reused `--out` must not keep what an earlier run left.
-for (const file of ['result.json', 'gen-api.log', 'body.md', 'branch.bundle']) {
+for (const file of ['result.json', 'gen-api.log', 'branch.bundle']) {
   rmSync(join(out, file), { force: true });
 }
 const base = git('rev-parse', 'HEAD');
